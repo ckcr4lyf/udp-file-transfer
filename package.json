@@ -3,10 +3,10 @@
   "version": "1.0.0",
   "description": "",
   "main": "index.js",
-  "dependencies": {
-    "@types/node": "^14.11.10"
+  "devDependencies": {
+    "@types/node": "^25.9.0",
+    "typescript": "^6.0.3"
   },
-  "devDependencies": {},
   "scripts": {
     "build": "tsc -p .",
     "server": "ts-node source/serverTest.ts",
