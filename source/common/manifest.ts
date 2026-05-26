@@ -81,6 +81,7 @@ export const segmentJob = async (serverIp: string, serverPort: number) => {
             }
         }
     } catch (error){
+        console.error(error);
         log.error(`Failed to get manifest after retry attempts`);
     }
 

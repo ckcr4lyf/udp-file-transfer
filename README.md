@@ -18,7 +18,7 @@ It is recommended to make a directory called `sendFiles` in the project root. Th
 An HLS stream can be generated from an existing video file with the following ffmpeg command:
 
 ```
-ffmpeg -re -i "Input.File.mkv" -map 0:v:0 -c:v:0 libx264 -b:v:0 1000k -preset slower -force_key_frames "expr:gte(t,n_forced*2)" -map 0:a:0 -c:a:0 aac -ac 2 -b:a:0 128k -hls_time 10 -hls_flags temp_file -hls_list_size 10 /path/to/sendFiles/live.m3u8
+ffmpeg -re -i "Input.File.mkv" -map 0:v:0 -c:v:0 libx264 -b:v:0 1000k -preset veryfast -force_key_frames "expr:gte(t,n_forced*2)" -map 0:a:0 -c:a:0 aac -ac 2 -b:a:0 128k -hls_time 2 -hls_flags temp_file -hls_list_size 10 /path/to/sendFiles/live.m3u8
 ```
 
 The server can then be started by running the following command in the parent directory:
