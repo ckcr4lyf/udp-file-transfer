@@ -7,6 +7,7 @@ import { fileDict, fileMeta, Job, peerInfo } from './common/interfaces';
 import { Logger } from './common/logger';
 import { getFile, parseManifest, segmentJob, sendManifest } from './common/manifest';
 import UDPHeader from './common/udpHeader';
+import { dispatchToSendTransfer } from './common/sendTransfers';
 import { remoteInfoToHash } from './common/utilities';
 import RequestHandler from './request';
 
@@ -64,7 +65,7 @@ socket.on('error', (socketError: NodeJS.ErrnoException) => {
 /**
  * Only incoming messages to handle (on listening port) rn are:
  * 
- * 1. File Download Request (create handler on new socket)
+ * 1. File Download Request (serve file on listening socket; ACKs routed via sendTransfers)
  * 2. Manifest request (insta-reply)
  * 3. Handshake request (insta-reply)
  * 4. Handshake response (no reply)
@@ -78,14 +79,15 @@ socket.on('message', (message: Buffer, remoteInfo: dgram.RemoteInfo) => {
     const header = UDPHeader.fromBinary(message.slice(0, 10));
     log.trace(`Received a message from ${remoteInfo.address}:${remoteInfo.port}`);
 
-    if (header.messageType === MESSAGES.FILE_DOWNLOAD_REQUEST){
+    if (header.messageType === MESSAGES.ACK && dispatchToSendTransfer(message, remoteInfo)){
+        return;
+    }
 
-        // Create a new socket thingy for it
-        const requestHandler = new RequestHandler(remoteInfo.address, remoteInfo.port, FOLDER_ROOT, {
+    if (header.messageType === MESSAGES.FILE_DOWNLOAD_REQUEST){
+        new RequestHandler(remoteInfo.address, remoteInfo.port, FOLDER_ROOT, {
             header: header,
             payload: message.slice(10),
-        });
-
+        }, socket);
     } else if (header.messageType === MESSAGES.MANIFEST_REQUEST){
         sendManifest(socket, remoteInfo, manifest, header.messageNumber + 1);
     } else if (header.messageType === MESSAGES.HANDSHAKE_REQUEST){

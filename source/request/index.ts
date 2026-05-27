@@ -10,6 +10,7 @@ import { fileData, fileXfer, message, promiseResolver } from '../common/interfac
 import { Logger } from '../common/logger';
 import { clear } from 'console';
 import { LOGLEVEL } from '../app';
+import { clientTransferKey, registerSendTransfer, unregisterSendTransfer } from '../common/sendTransfers';
 
 
 // This class contains a "connection" with a peer 
@@ -42,7 +43,9 @@ export default class RequestHandler {
     public totalExpected: number; // Total number of packets expected for this file
     public receivedPackets: Set<number>; // Unique packet numbers received for current download
     public windowRetryCount: number; // RETRY ACKs sent for the current window
-    public finalPort: boolean; // Initially false, when the server replies we update port.
+    public finalPort: boolean; // When false, set peerPort from first reply (legacy ephemeral senders)
+    public clientTransferKey: string; // Map key for uploads on the listening socket
+    public ownsSocket: boolean;
 
     // For manifest requests
     public attemptCount: number;
@@ -63,18 +66,23 @@ export default class RequestHandler {
     //Log
     public log: Logger;
     
-    constructor(peerAddress: string, peerPort: number, folderRoot: string, request: null | message){
+    constructor(peerAddress: string, peerPort: number, folderRoot: string, request: null | message, replySocket: dgram.Socket | null = null){
         this.peerAddress = peerAddress;
         this.peerPort = peerPort;
         this.folderRoot = folderRoot;
         this.finalPort = true;
-        this.sendMode = false; // Default to file recv
-        this.log = new Logger(LOGLEVEL); //TODO: Loglevel in global constant
+        this.sendMode = false;
+        this.clientTransferKey = '';
+        this.ownsSocket = replySocket === null;
+        this.log = new Logger(LOGLEVEL);
         this.attemptCount = 0;
         
-        this.socket = dgram.createSocket('udp4');
-        // this.handleMessage.bind(this);
-        this.socket.on('message', this.handleMessage.bind(this));
+        if (replySocket !== null){
+            this.socket = replySocket;
+        } else {
+            this.socket = dgram.createSocket('udp4');
+            this.socket.on('message', this.handleMessage.bind(this));
+        }
         
         // The stuff about the file we need to send
         this.fileData = {
@@ -129,13 +137,22 @@ export default class RequestHandler {
         // But if we make the request, then we probably dont need this? TBD
         if (request !== null){
             this.log.debug(`Seeding requestHandler with request`);
-            this.sendMode = true; // We are now in sending mode. We dont care about message number (reply). TBD
+            this.sendMode = true;
             this.request = request;
+            this.clientTransferKey = clientTransferKey(peerAddress, peerPort);
+            if (replySocket !== null){
+                registerSendTransfer(this);
+            }
             this.handleFileDownload();
         }
-        
-        // TODO: Function map of how to handle types of messages
     }
+
+    cleanupSendTransfer = (): void => {
+        if (this.sendMode && this.clientTransferKey !== ''){
+            unregisterSendTransfer(this);
+            this.clientTransferKey = '';
+        }
+    };
 
     /** Scale with paced sender so a full window can arrive before we time out. */
     recvTimeoutMs = (): number => {
@@ -159,8 +176,7 @@ export default class RequestHandler {
         * 
         * FILE_DATA
         * If we had requested a file, then the incoming data from the peer (acting as a server)
-        * Note: We send request to their listening port, but probably receive from another
-        * We should update server port here because this is what expects our ACKs
+        * If the sender uses a separate ephemeral socket, update peerPort from the first reply.
         * 
         */
         
@@ -260,6 +276,7 @@ export default class RequestHandler {
             this.log.error(`File does not exist!`);
             const header = new UDPHeader(messageHeader.messageNumber + 1, 0x01, 0x01, MESSAGES.FILE_DOWNLOAD_NOT_FOUND, 0x00, 0x00);
             this.socket.send(header.asBinary(), this.peerPort, this.peerAddress);
+            this.cleanupSendTransfer();
             return;
         }
         
@@ -299,8 +316,8 @@ export default class RequestHandler {
         const packetsLeft = this.fileData.totalPackets - this.fileXfer.packetPosition + 1;
         
         if (packetsLeft === 0){
-            // Should never happen
-            this.log.error(`sendWindow called when nothing left to send. Returning.`);
+            this.log.trace(`sendWindow: transfer complete for ${this.request?.payload.toString()}`);
+            this.cleanupSendTransfer();
             return;
         }
         
@@ -326,7 +343,7 @@ export default class RequestHandler {
         }
 
         if (this.fileXfer.packetPosition + this.fileXfer.lastWindowSize > this.fileData.totalPackets){
-            this.log.info(`Finished file transfer of ${this.request?.payload.toString()} to ${this.peerAddress}:${this.peerPort}`);
+            this.log.info(`Sent last window for ${this.request?.payload.toString()} to ${this.peerAddress}:${this.peerPort}`);
         }
     }
     
