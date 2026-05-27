@@ -39,7 +39,8 @@ export default class Server {
         this.fileXfer = {
             windowSize: 0,
             packetPosition: 0,
-            messageNumber: 0
+            messageNumber: 0,
+            lastWindowSize: 0,
         };
         
         this.socket.on('message', this.handleMessage);
@@ -89,11 +90,18 @@ export default class Server {
         // Check the ACK flag
         let multiplier = 1;
 
+        if (header.ACKS_VALUE === ACKS.RETRY){
+            logger.debug(`Received RETRY ACK — resending window from packet ${this.fileXfer.packetPosition}`);
+            void this.sendWindow(header, rinfo);
+            return;
+        }
+
+        this.fileXfer.packetPosition += this.fileXfer.lastWindowSize;
+
         if (header.ACKS_VALUE === ACKS.DOUBLE){
             multiplier *= 2;
             logger.debug(`Received a DOUBLE ACK! Changed windowSize to ${this.fileXfer.windowSize * multiplier}`);
         } else if (header.ACKS_VALUE === ACKS.STAY){
-            // Do nothing
             logger.debug(`Received a STAY ACK! Keeping window size as ${this.fileXfer.windowSize}`);
         } else if (header.ACKS_VALUE === ACKS.HALF){
             if (this.fileXfer.windowSize % 2 === 0){
@@ -104,14 +112,14 @@ export default class Server {
             }
         }
 
-        this.fileXfer.windowSize = this.fileXfer.windowSize *  multiplier; //TODO: Linear as an alternative if a flag is set? Or custom window size even
+        this.fileXfer.windowSize = this.fileXfer.windowSize *  multiplier;
         if (this.fileXfer.packetPosition + this.fileXfer.windowSize > this.fileData.totalPackets){
             this.fileXfer.windowSize = (this.fileData.totalPackets - this.fileXfer.packetPosition) + 1;
         }
-        this.sendWindow(header, rinfo);
+        void this.sendWindow(header, rinfo);
     }
 
-    sendWindow = (header: UDPHeader, rinfo: dgram.RemoteInfo) => {
+    sendWindow = async (header: UDPHeader, rinfo: dgram.RemoteInfo) => {
         //Loop for i from position
         //Upto the windowLength
         //Prepare packets
@@ -128,6 +136,8 @@ export default class Server {
             return;
         }
 
+        this.fileXfer.lastWindowSize = this.fileXfer.windowSize;
+
         for (let i = 0; i < this.fileXfer.windowSize; i++){
             const packetNumber = this.fileXfer.packetPosition + i;
             logger.trace(`Set packet number to ${packetNumber}`);
@@ -136,16 +146,11 @@ export default class Server {
             const responseHeader = new UDPHeader(this.fileXfer.messageNumber, packetNumber, this.fileData.totalPackets, MESSAGES.FILE_DOWNLOAD_CONTENTS, 0x00, payload.length);
             const packet = Buffer.concat([responseHeader.asBinary(), payload]);
             
-            //Introduce a bit of a random delay, to send packets out of order
-            //Useful for localhost testing.
             this.socket.send(packet, rinfo.port, rinfo.address);
-            // const delay = Math.floor(Math.random() * 100);
-            // setTimeout(() => {
-            //     this.socket.send(packet, rinfo.port, rinfo.address);
-            // }, delay)
+            if ((i + 1) % SETTINGS.SEND_INTERVAL_COUNT === 0) {
+                await sleep(SETTINGS.SEND_INTERVAL_TIME);
+            }
         }
-
-        this.fileXfer.packetPosition += this.fileXfer.windowSize;
     }
 
     handleFileDowload = async (msg: Buffer, header: UDPHeader, rinfo: dgram.RemoteInfo) => {
@@ -169,13 +174,14 @@ export default class Server {
 
         this.fileData = { totalPackets, fullPackets, leftoverSize, file };
         this.fileXfer = {
-            windowSize: 5, //TODO: Handle case where filesize needs less than windowsize packets
+            windowSize: 5,
             packetPosition: 1,
-            messageNumber: header.messageNumber + 1
+            messageNumber: header.messageNumber + 1,
+            lastWindowSize: 0,
         };
 
         logger.info(`We have ${fullPackets} full sized packets, and leftover packet of size ${leftoverSize}`);
-        this.sendWindow(header, rinfo);
+        await this.sendWindow(header, rinfo);
         return;
     }
 }

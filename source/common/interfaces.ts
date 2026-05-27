@@ -18,6 +18,7 @@ export interface fileXfer {
     windowSize: number;
     packetPosition: number;
     messageNumber: number;
+    lastWindowSize: number;
 }
 
 export interface lastWindow {

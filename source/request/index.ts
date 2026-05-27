@@ -16,10 +16,9 @@ import { LOGLEVEL } from '../app';
 // via an "outgoing" UDP socket, and associates 
 // the replies within itself
 
-const RECV_TIMEOUT = 10 * 100; // 1000 milliseconds?
-const RECV_RATIO_TIMEOUT_STAY = 0.99; // If we got this ratio of packets but timed out, do not half
 const CONSECUTIVE_FULL_WINDOW_DOUBLE = 50;  // If we get this many consecutive 100% windows after a timeout, we enable double again.
 const MANIFEST_RETRY_LIMIT = 3;
+const WINDOW_RETRY_LIMIT = 8;
 
 export default class RequestHandler {
     
@@ -41,7 +40,8 @@ export default class RequestHandler {
     public recvWindow: message[]; // The packets for the current window
     public recvWindowExpected: number; // Number of packets expected in current window
     public totalExpected: number; // Total number of packets expected for this file
-    public recvAssumedCount: number; // Number of packets assumed to have been received (counting lost)
+    public receivedPackets: Set<number>; // Unique packet numbers received for current download
+    public windowRetryCount: number; // RETRY ACKs sent for the current window
     public finalPort: boolean; // Initially false, when the server replies we update port.
 
     // For manifest requests
@@ -88,7 +88,8 @@ export default class RequestHandler {
         this.fileXfer = {
             windowSize: 0,
             packetPosition: 0,
-            messageNumber: 0, // This should be request message number + 1
+            messageNumber: 0,
+            lastWindowSize: 0,
         };
         
         // The peer recv stuffs
@@ -108,7 +109,8 @@ export default class RequestHandler {
         this.recvWindow = [];
         this.recvWindowExpected = -1;
         this.totalExpected = -1;
-        this.recvAssumedCount = 0;
+        this.receivedPackets = new Set();
+        this.windowRetryCount = 0;
         
         // Seed resolvers with empty functions
         this.pingResolver = {
@@ -133,6 +135,12 @@ export default class RequestHandler {
         }
         
         // TODO: Function map of how to handle types of messages
+    }
+
+    /** Scale with paced sender so a full window can arrive before we time out. */
+    recvTimeoutMs = (): number => {
+        const pacedWindowMs = this.recvWindowExpected * SETTINGS.SEND_INTERVAL_TIME;
+        return Math.max(SETTINGS.PEER_RECV_TIMEOUT, pacedWindowMs + 1000);
     }
     
     handleMessage(message: Buffer, remoteInfo: dgram.RemoteInfo){
@@ -202,15 +210,20 @@ export default class RequestHandler {
         
         let multiplier = 1;
         
+        if (messageHeader.ACKS_VALUE === ACKS.RETRY){
+            this.log.trace(`Received RETRY ACK — resending window from packet ${this.fileXfer.packetPosition}`);
+            void this.sendWindow();
+            return;
+        }
+
+        this.fileXfer.packetPosition += this.fileXfer.lastWindowSize;
+
         if (messageHeader.ACKS_VALUE === ACKS.DOUBLE){
             multiplier = 2;
             this.log.trace(`Received a DOUBLE ACK! Changed window size to ${this.fileXfer.windowSize * multiplier}`);
         } else if (messageHeader.ACKS_VALUE === ACKS.STAY){
-            // Do nothing
             this.log.trace(`Received a STAY ACK! Doing nothing...`);
         } else if (messageHeader.ACKS_VALUE === ACKS.HALF){
-            
-            // Check if it is divisible in the first place
             if (this.fileXfer.windowSize % 2 === 0){
                 multiplier = 0.5;
                 this.log.trace(`Received a HALF ACK! Changed window size to ${this.fileXfer.windowSize * multiplier}`);
@@ -221,14 +234,12 @@ export default class RequestHandler {
         
         this.fileXfer.windowSize *= multiplier;
         
-        // If we have less packets to send (end of file) than window size, adjust
         if (this.fileXfer.packetPosition + this.fileXfer.windowSize > this.fileData.totalPackets){
             this.fileXfer.windowSize = (this.fileData.totalPackets - this.fileXfer.packetPosition) + 1;
             this.log.debug(`For last window, changed size to ${this.fileXfer.windowSize}`);
         }
         
-        // this.sendWindow(messageHeader, remoteInfo);
-        this.sendWindow();
+        void this.sendWindow();
     }
     
     handleFileDownload(){
@@ -265,9 +276,10 @@ export default class RequestHandler {
         
         this.fileData = { totalPackets, fullPackets, leftoverSize, file };
         this.fileXfer = {
-            windowSize: 5, // Start with 5
+            windowSize: 5,
             packetPosition: 1,
             messageNumber: messageHeader.messageNumber + 1,
+            lastWindowSize: 0,
         };
         
         const remoteInfo: dgram.RemoteInfo = {
@@ -279,11 +291,10 @@ export default class RequestHandler {
         
         this.log.debug(`We have ${fullPackets} full sized packets, and a leftover packet of size ${leftoverSize}`);
         this.log.info(`Starting sending file ${filename} to ${this.peerAddress}:${this.peerPort}`);
-        // this.sendWindow(messageHeader, remoteInfo);
-        this.sendWindow();
+        void this.sendWindow();
     }
     
-    sendWindow(){
+    sendWindow = async () => {
         
         const packetsLeft = this.fileData.totalPackets - this.fileXfer.packetPosition + 1;
         
@@ -297,6 +308,8 @@ export default class RequestHandler {
             this.fileXfer.windowSize = packetsLeft;
         }
         
+        this.fileXfer.lastWindowSize = this.fileXfer.windowSize;
+
         for (let i = 0; i < this.fileXfer.windowSize; i++){
             const packetNumber = this.fileXfer.packetPosition + i;
             this.log.trace(`Set packet number to ${packetNumber}`);
@@ -307,11 +320,12 @@ export default class RequestHandler {
             const packet = Buffer.concat([responseHeader.asBinary(), payload]);
             
             this.socket.send(packet, this.peerPort, this.peerAddress);
+            if ((i + 1) % SETTINGS.SEND_INTERVAL_COUNT === 0) {
+                await sleep(SETTINGS.SEND_INTERVAL_TIME);
+            }
         }
-        
-        this.fileXfer.packetPosition += this.fileXfer.windowSize;
 
-        if (this.fileXfer.packetPosition === this.fileData.totalPackets + 1){
+        if (this.fileXfer.packetPosition + this.fileXfer.lastWindowSize > this.fileData.totalPackets){
             this.log.info(`Finished file transfer of ${this.request?.payload.toString()} to ${this.peerAddress}:${this.peerPort}`);
         }
     }
@@ -340,15 +354,17 @@ export default class RequestHandler {
         this.recvWindowExpected = 5; // Initial window size
         this.recvMessages = [];
         this.recvWindow = [];
+        this.receivedPackets = new Set();
+        this.windowRetryCount = 0;
         this.totalExpected = -1;
-        this.finalPort = false; // We are sending to servers listening, but will update on first reply
+        this.finalPort = false;
         this.sentAt = performance.now();
         
         // Send the actual request
         this.socket.send(packet, this.peerPort, this.peerAddress);
         
         // Register the timeout handler (for entire window)
-        this.timeout = setTimeout(this.handleTimeout.bind(this), RECV_TIMEOUT);
+        this.timeout = setTimeout(this.handleTimeout.bind(this), this.recvTimeoutMs());
         
         // Return a promise, store the resolution functions for later use
         return new Promise((resolve, reject) => {
@@ -371,7 +387,13 @@ export default class RequestHandler {
             this.finalPort = true;
         }
         
+        const packetNumber = messageHeader.packetNumber;
+        if (this.receivedPackets.has(packetNumber)){
+            return;
+        }
+
         this.recvAt = performance.now();
+        this.receivedPackets.add(packetNumber);
         this.recvMessages.push(message);
         
         // Set the total expected for this file, if not yet set
@@ -379,9 +401,8 @@ export default class RequestHandler {
             this.totalExpected = messageHeader.totalPackets;
         }
         
-        // If this packet means we got it all, then we can move on directly
-        if (this.recvMessages.length + this.recvAssumedCount === this.totalExpected){
-            this.log.debug(`Received all packets!`);
+        if (this.receivedPackets.size === this.totalExpected){
+            this.log.debug(`Received all ${this.totalExpected} unique packets`);
             this.assembleFile();
             
             if (this.timeout !== null){
@@ -391,13 +412,19 @@ export default class RequestHandler {
             return;
         }
         
+        if (this.timeout){
+            clearTimeout(this.timeout);
+        }
+        this.timeout = setTimeout(this.handleTimeout.bind(this), this.recvTimeoutMs());
+
         // Otherwise we wait for window to fill up (or timeout)
         this.recvWindow.push(message);
         
         // Check if window is full
         if (this.recvWindow.length === this.recvWindowExpected){
             this.log.trace(`Window of size ${this.recvWindowExpected} is full!`);
-            this.recvWindow = []; // Messages are already "saved" in this.recvMessages
+            this.windowRetryCount = 0;
+            this.recvWindow = [];
             
             let ackHeader: UDPHeader;
             
@@ -436,9 +463,18 @@ export default class RequestHandler {
             // }
             
             // Request next window
-            this.timeout = setTimeout(this.handleTimeout.bind(this), RECV_TIMEOUT);
+            this.timeout = setTimeout(this.handleTimeout.bind(this), this.recvTimeoutMs());
             this.socket.send(ackHeader.asBinary(), this.peerPort, this.peerAddress);
         }        
+    }
+
+    rejectDownload(reason: string){
+        this.log.error(reason);
+        if (this.timeout !== null){
+            clearTimeout(this.timeout);
+            this.timeout = null;
+        }
+        this.dataResolver.reject(new Error(reason));
     }
     
     handleTimeout(){
@@ -471,106 +507,97 @@ export default class RequestHandler {
         }
 
         if (this.request?.header.messageType === MESSAGES.FILE_DOWNLOAD_REQUEST){
-            
-            if (this.recvWindow.length === 0){
-                // Got nothing in this window!
-                // Prolly request / ACK lost.
-                // TODO: handle this.
-                this.log.warn(`Receive window was empty at the timeout (No packets received)`);
 
-                // If the first request itself had no response
-                // as bads as file not found (maybe worse - peer cannot accept incoming)
-                // reject it
-                if (this.recvMessages.length === 0){
-                    this.log.error(`Actually, this peer gave nothing. Rejecting...`);
-                    return this.dataResolver.reject();
+            if (this.receivedPackets.size === this.totalExpected){
+                this.assembleFile();
+                return;
+            }
+
+            if (this.recvWindow.length === 0){
+                if (this.receivedPackets.size === 0){
+                    this.rejectDownload(`No response from peer for ${this.request.payload.toString()}`);
                 } else {
+                    this.rejectDownload(`Timed out waiting for next window (${this.receivedPackets.size}/${this.totalExpected} packets so far)`);
+                }
+                return;
+            }
+
+            const recvRatio = this.recvWindow.length / this.recvWindowExpected;
+            this.log.debug(`Timed out with ${this.recvWindow.length}/${this.recvWindowExpected} packets in window (${(recvRatio * 100).toFixed(0)}%)`);
+
+            if (this.recvWindow.length < this.recvWindowExpected){
+                if (this.windowRetryCount < WINDOW_RETRY_LIMIT){
+                    this.windowRetryCount++;
+                    this.log.warn(
+                        `Incomplete window (${this.recvWindow.length}/${this.recvWindowExpected}), RETRY ${this.windowRetryCount}/${WINDOW_RETRY_LIMIT}`
+                    );
+                    this.recvWindow = [];
+                    const ackHeader = new UDPHeader(null, UDPHeader.makeUInt16(ACKS.RETRY, 0x00), 0x01, MESSAGES.ACK, 0x00, 0x00);
+                    if (this.timeout){
+                        clearTimeout(this.timeout);
+                    }
+                    this.timeout = setTimeout(this.handleTimeout.bind(this), this.recvTimeoutMs());
+                    this.socket.send(ackHeader.asBinary(), this.peerPort, this.peerAddress);
                     return;
                 }
+                this.rejectDownload(
+                    `Incomplete window for ${this.request.payload.toString()} (${this.receivedPackets.size}/${this.totalExpected} unique packets after ${WINDOW_RETRY_LIMIT} retries)`
+                );
+                return;
             }
-            
-            const remainingWindow = this.recvWindowExpected - this.recvWindow.length;
-            const recvRatio = this.recvWindow.length / this.recvWindowExpected;
-            this.log.debug(`Time out! Received ${recvRatio * 100}% packets in window of size ${this.recvWindowExpected}`);
-            
-            
-            // If we still expect more for this file, then we should send the corresponding ACK
-            if (this.recvMessages.length + this.recvAssumedCount + this.recvWindowExpected < this.totalExpected){
-                
-                // Update recvAssumedCount as if we received all the packets
-                this.recvAssumedCount += remainingWindow;
-                
-                let multiplier = 1;
-                let ackHeader: UDPHeader;
-                
-                if (this.recvWindowExpected % 2 === 0 && recvRatio < RECV_RATIO_TIMEOUT_STAY){
-                    this.log.debug(`Halving the recv window size`);
-                    multiplier = 0.5;
-                    ackHeader = new UDPHeader(null, UDPHeader.makeUInt16(ACKS.HALF, 0x00), 0x01, MESSAGES.ACK, 0x00, 0x00);
-                } else {
-                    // Keep multiplier at 1 as % of packets receives is above out threshold.
-                    ackHeader = new UDPHeader(null, UDPHeader.makeUInt16(ACKS.STAY, 0x00), 0x01, MESSAGES.ACK, 0x00, 0x00);
-                }
-                
-                this.recvWindow = [];
-                this.recvWindowExpected *= multiplier;
-                
-                // if (packetsLeft < this.recvWindowExpected){
-                //     this.log.debug(`packetsLeft (${packetsLeft}) is less than recvExpected (${this.recvWindowExpected}). Changing it...`);
-                //     this.recvWindowExpected = packetsLeft;
-                // }
-                
-                // Reset any window timeout
-                if (this.timeout){
-                    clearTimeout(this.timeout);
-                }
-                
-                // Request next window
-                this.timeout = setTimeout(this.handleTimeout.bind(this), RECV_TIMEOUT);
-                this.socket.send(ackHeader.asBinary(), this.peerPort, this.peerAddress);
-            } else {
-                // This was the last window anyway. Just assemble the file with what we have
-                this.log.debug(`Received ${this.recvMessages.length}/${this.totalExpected} packets.`);
-                this.assembleFile();
+
+            // Full unique window but still waiting — ACK race; request next window.
+            this.recvWindow = [];
+            const ackHeader = new UDPHeader(null, UDPHeader.makeUInt16(ACKS.STAY, 0x00), 0x01, MESSAGES.ACK, 0x00, 0x00);
+            if (this.timeout){
+                clearTimeout(this.timeout);
             }
+            this.timeout = setTimeout(this.handleTimeout.bind(this), this.recvTimeoutMs());
+            this.socket.send(ackHeader.asBinary(), this.peerPort, this.peerAddress);
         } else {
             this.log.error(`Wrong message type??? WTF`);
         }
     }
     
     assembleFile(){
-        
+
+        if (this.receivedPackets.size !== this.totalExpected){
+            this.rejectDownload(
+                `Refusing to write ${this.request?.payload.toString()}: ${this.receivedPackets.size}/${this.totalExpected} unique packets`
+            );
+            return;
+        }
+
         const buffer = Buffer.alloc(this.totalExpected * 1400);
-        let minCopied = 1400;
-        let recvRatio = this.recvMessages.length / this.totalExpected;
         const timeTaken = this.recvAt - this.sentAt;
         
-        // Loop over the messages, find correct position, copy it into buffer
         for (let i = 0; i < this.recvMessages.length; i++){
-            
             const packetIndex = this.recvMessages[i].header.packetNumber - 1;
             const filePosition = packetIndex * 1400;
-            this.recvMessages[i].payload.copy(buffer, filePosition);
-            
-            if (this.recvMessages[i].payload.length < 1400){
-                this.log.trace(`Min copied is ${this.recvMessages[i].payload.length}`);
-                minCopied = this.recvMessages[i].payload.length;
-            }
+            this.recvMessages[i].payload.copy(buffer, filePosition, 0, this.recvMessages[i].payload.length);
         }
-        
-        this.log.trace(`Buffer len is ${buffer.length}`);
-        const extraBytes = 1400 - minCopied; // The last packet probably had less than 1400 bytes. We need to trim this from the final buffer
-        const finalFileSize = buffer.length - extraBytes;
+
+        const lastPacket = this.recvMessages.find(m => m.header.packetNumber === this.totalExpected);
+        let finalFileSize = buffer.length;
+        if (lastPacket && lastPacket.payload.length < 1400){
+            finalFileSize = (this.totalExpected - 1) * 1400 + lastPacket.payload.length;
+        }
         const finalFile = buffer.slice(0, finalFileSize);
-        const throughput = finalFileSize / timeTaken; // (bytes / milliseconds) = KB/s
-        this.log.info(`Received ${(recvRatio * 100).toFixed(2)}% of ${this.request?.payload.toString()} in ${timeTaken.toFixed(2)}ms. (${throughput.toFixed(2)}KB/s!)`);
+        const throughput = finalFileSize / timeTaken;
+        this.log.info(
+            `Received ${this.receivedPackets.size}/${this.totalExpected} unique packets for ${this.request?.payload.toString()} in ${timeTaken.toFixed(2)}ms (${throughput.toFixed(2)}KB/s)`
+        );
         
-        // Write the file to disk
-        fs.writeFileSync(path.join(this.folderRoot, this.request?.payload.toString() || 'backup.bin'), finalFile);
+        const filename = this.request?.payload.toString() || 'backup.bin';
+        const outPath = path.join(this.folderRoot, filename);
+        const tmpPath = `${outPath}.tmp`;
+        fs.writeFileSync(tmpPath, finalFile);
+        fs.renameSync(tmpPath, outPath);
         
         // Reset params
         this.request = null;
         this.recvMessages = [];
+        this.receivedPackets = new Set();
         this.recvWindowExpected = -1;
         this.recvWindow = [];
         this.timedOut = false;
@@ -600,7 +627,7 @@ export default class RequestHandler {
         }
 
         this.socket.send(header.asBinary(), this.peerPort, this.peerAddress);
-        this.timeout = setTimeout(this.handleTimeout.bind(this), RECV_TIMEOUT);
+        this.timeout = setTimeout(this.handleTimeout.bind(this), SETTINGS.PEER_RECV_TIMEOUT);
 
         return new Promise((resolve, reject) => {
             this.dataResolver = { resolve, reject };

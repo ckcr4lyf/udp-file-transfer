@@ -25,8 +25,8 @@ const mode = args[4];
 export const PORT = parseInt(args[2]);
 // export const FOLDER_ROOT = path.join(process.cwd(), args[3]);
 export const FOLDER_ROOT = args[3];
-export const LOGLEVEL = 0;
-export const QUEUE_LOGLEVEL = 0; // For debugging queue exclusively
+export const LOGLEVEL = 1;
+export const QUEUE_LOGLEVEL = 1; // For debugging queue exclusively
 export const QUEUE_LOG = new Logger(QUEUE_LOGLEVEL);
 
 

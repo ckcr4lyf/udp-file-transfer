@@ -17,6 +17,7 @@ export enum ACKS {
     STAY = 0x00,
     DOUBLE = 0x01,
     HALF = 0x02,
+    RETRY = 0x03,
     COMPLETE = 0x10
 }
 
